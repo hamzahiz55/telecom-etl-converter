@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environment
+.venv/
+venv/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment / secrets
+.env
+
+# Data files
+*.dat
+*.bin
+*.ber
+*.csv
+*.add
+*.asn1
+
+# Generated files
+*.docx
+generate_spec.py
+test_msc.py
+nul
+
+# Logs
+logs/
+*.log
+
+# State files
+*.db
+
+# Staging
+staging/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Auto-generated
+ascii_schemas.json
