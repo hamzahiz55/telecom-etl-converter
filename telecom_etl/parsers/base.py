@@ -30,6 +30,8 @@ class ParserResult:
     delimiter: Optional[str] = None
     encoding: str = "utf-8"
     total_rows: int = 0
+    column_types: dict[str, str] = field(default_factory=dict)
+    default_type: str = "TEXT"
     _records_iterator: Optional[Iterator[dict[str, Any]]] = field(
         default=None, repr=False
     )

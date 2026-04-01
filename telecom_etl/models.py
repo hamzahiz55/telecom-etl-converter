@@ -74,6 +74,8 @@ class CSVSchema(BaseModel):
     skip_header: bool = False
     quote_char: str = '"'
     escape_char: Optional[str] = None
+    column_types: dict[str, str] = {}
+    default_type: str = "VARCHAR(255)"
 
     @computed_field
     @property

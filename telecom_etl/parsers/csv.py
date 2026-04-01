@@ -90,10 +90,55 @@ class CSVParser(SchemaAwareParser):
                     headers=entry["headers"],
                     delimiter=entry.get("delimiter", ","),
                     table=entry.get("table"),
+                    column_types=entry.get("column_types", {}),
+                    default_type=entry.get("default_type", "VARCHAR(255)"),
                 )
                 self.register_schema(schema)
         except Exception as e:
             raise ParserError(f"Failed to load schema catalog: {e}")
+
+    def _profile_column_lengths(
+        self,
+        file_path: Path,
+        headers: list[str],
+        delimiter: str,
+        encoding: str,
+        skip_header: bool = True,
+    ) -> dict[str, str]:
+        """Scan file to compute max value length per column.
+
+        Returns a dict of column_name -> VARCHAR(n) type strings.
+        """
+        import math
+
+        col_maxes: dict[str, int] = {}
+        try:
+            with open(file_path, encoding=encoding, errors="replace") as f:
+                reader = csv.reader(f, delimiter=delimiter)
+                if skip_header:
+                    next(reader, None)
+                for row in reader:
+                    for i, val in enumerate(row):
+                        if i < len(headers):
+                            val_len = len(val)
+                            if val_len > col_maxes.get(headers[i], 0):
+                                col_maxes[headers[i]] = val_len
+        except Exception:
+            return {}
+
+        column_types = {}
+        for col, max_len in col_maxes.items():
+            optimal = max(10, math.ceil(max_len * 1.2))
+            # Round up to clean sizes
+            for threshold in (10, 20, 30, 50, 100, 150, 200, 255, 500, 1000):
+                if optimal <= threshold:
+                    optimal = threshold
+                    break
+            else:
+                optimal = ((optimal // 500) + 1) * 500
+            column_types[col] = f"VARCHAR({optimal})"
+
+        return column_types
 
     def _save_schema_to_catalog(
         self,
@@ -101,6 +146,7 @@ class CSVParser(SchemaAwareParser):
         pattern: str,
         headers: list[str],
         delimiter: str,
+        column_types: dict[str, str] | None = None,
     ) -> None:
         """Save a new schema to the catalog file.
 
@@ -109,6 +155,7 @@ class CSVParser(SchemaAwareParser):
             pattern: File pattern to match.
             headers: Column headers.
             delimiter: Field delimiter.
+            column_types: Optional dict of column -> VARCHAR(n) types.
         """
         if not self._schema_catalog_path:
             return
@@ -133,6 +180,9 @@ class CSVParser(SchemaAwareParser):
                 "delimiter": delimiter,
                 "table": schema_name.lower(),
             }
+            if column_types:
+                new_schema["column_types"] = column_types
+                new_schema["default_type"] = "VARCHAR(255)"
             data["schemas"].append(new_schema)
 
             # Save back to file
@@ -233,6 +283,7 @@ class CSVParser(SchemaAwareParser):
         # Determine headers
         headers = options.get("headers")
         skip_header_row = False
+        profiled_types = {}
 
         if headers:
             # User-provided headers
@@ -260,21 +311,32 @@ class CSVParser(SchemaAwareParser):
                 headers = normalize_headers([c.strip() for c in first_row])
                 skip_header_row = True
 
+                # Profile column lengths from actual data
+                profiled_types = self._profile_column_lengths(
+                    file_path, headers, delimiter,
+                    encoding=stream.encoding, skip_header=True,
+                )
+
                 # Auto-register new schema if enabled
                 if self._auto_register:
                     schema_name = extract_flow_token(file_path.stem).upper()
                     pattern = f"{schema_name}_*"
-                    # Store original (non-normalized) headers for schema
                     original_headers = [c.strip() for c in first_row]
                     self._save_schema_to_catalog(
                         schema_name=schema_name,
                         pattern=pattern,
                         headers=original_headers,
                         delimiter=delimiter,
+                        column_types=profiled_types,
                     )
             else:
                 # Generate column names
                 headers = [f"column_{i+1}" for i in range(len(first_row))]
+                # Profile with generated column names
+                profiled_types = self._profile_column_lengths(
+                    file_path, headers, delimiter,
+                    encoding=stream.encoding, skip_header=False,
+                )
 
         # Derive flow and table names
         flow_name = self._derive_flow_name(file_path, schema)
@@ -304,6 +366,17 @@ class CSVParser(SchemaAwareParser):
 
             stream.close()
 
+        # Determine column types - from schema or from profiling
+        if schema and schema.column_types:
+            col_types = schema.column_types
+            def_type = schema.default_type
+        elif not schema and profiled_types:
+            col_types = profiled_types
+            def_type = "VARCHAR(255)"
+        else:
+            col_types = {}
+            def_type = "TEXT"
+
         return ParserResult(
             file_metadata=metadata,
             columns=headers,
@@ -312,6 +385,8 @@ class CSVParser(SchemaAwareParser):
             schema_name=schema.name if schema else None,
             delimiter=delimiter,
             encoding=stream.encoding,
+            column_types=col_types,
+            default_type=def_type,
             _records_iterator=record_generator(),
         )
 

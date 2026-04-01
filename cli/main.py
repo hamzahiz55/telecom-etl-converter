@@ -534,6 +534,189 @@ def inspect(ctx: Context, file: Path, lines: int):
         console.print(f"[red]Parse error: {e}[/red]")
 
 
+@cli.command()
+@click.argument("files", nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.option("-d", "--directory", type=click.Path(exists=True, path_type=Path), help="Profile all files in directory")
+@click.option("-p", "--pattern", default="*", help="File pattern for directory mode")
+@click.option("--margin", default=1.2, help="Safety margin multiplier for max length (default: 1.2)")
+@click.option("--min-length", default=10, help="Minimum VARCHAR length (default: 10)")
+@click.option("--catalog", default="ascii_schemas.json", help="Schema catalog file to update")
+@pass_context
+def profile(ctx: Context, files: tuple[Path], directory: Optional[Path],
+            pattern: str, margin: float, min_length: int, catalog: str):
+    """Profile files to detect optimal column lengths.
+
+    Scans data files to compute max value lengths per column, then updates
+    the schema catalog with VARCHAR(n) types for database optimization.
+    """
+    import csv
+    import io
+    import json
+    import math
+
+    from telecom_etl.parsers.registry import get_default_registry
+
+    # Collect files
+    file_list = list(files)
+    if directory:
+        file_list.extend(sorted(directory.glob(pattern)))
+    file_list = [f for f in file_list if f.is_file()]
+
+    if not file_list:
+        console.print("[red]No files specified.[/red]")
+        return
+
+    registry = get_default_registry()
+
+    # Track max lengths per schema
+    # schema_name -> {column_name -> max_length}
+    schema_profiles: dict[str, dict[str, int]] = {}
+    schema_meta: dict[str, dict] = {}  # schema_name -> {table, delimiter, patterns, headers}
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Profiling files...", total=len(file_list))
+
+        for file_path in file_list:
+            try:
+                parser = registry.get_parser(file_path)
+                if not parser or "csv" not in parser.name.lower():
+                    progress.advance(task)
+                    continue
+
+                result = parser.parse(file_path)
+                schema_name = result.schema_name or result.flow_name
+
+                if schema_name not in schema_profiles:
+                    schema_profiles[schema_name] = {}
+                    schema_meta[schema_name] = {
+                        "table": result.table_name,
+                        "columns": result.columns,
+                    }
+
+                col_maxes = schema_profiles[schema_name]
+
+                for record in result.iter_records():
+                    for col, val in record.items():
+                        if col.startswith("__"):
+                            continue
+                        val_len = len(str(val)) if val else 0
+                        if val_len > col_maxes.get(col, 0):
+                            col_maxes[col] = val_len
+
+            except Exception as e:
+                console.print(f"  [yellow]Warning: {file_path.name}: {e}[/yellow]")
+
+            progress.advance(task)
+
+    if not schema_profiles:
+        console.print("[yellow]No CSV schemas profiled.[/yellow]")
+        return
+
+    # Load existing catalog
+    catalog_path = Path(catalog)
+    if catalog_path.exists():
+        catalog_data = json.loads(catalog_path.read_text(encoding="utf-8"))
+    else:
+        catalog_data = {"schemas": []}
+
+    existing_schemas = {s["name"]: s for s in catalog_data.get("schemas", [])}
+
+    # Update schemas with column_types
+    updated = 0
+    for schema_name, col_maxes in schema_profiles.items():
+        column_types = {}
+        for col, max_len in sorted(col_maxes.items()):
+            # Apply margin and minimum
+            optimal = max(min_length, math.ceil(max_len * margin))
+            # Round up to nice numbers
+            if optimal <= 10:
+                optimal = 10
+            elif optimal <= 20:
+                optimal = 20
+            elif optimal <= 30:
+                optimal = 30
+            elif optimal <= 50:
+                optimal = 50
+            elif optimal <= 100:
+                optimal = 100
+            elif optimal <= 150:
+                optimal = 150
+            elif optimal <= 200:
+                optimal = 200
+            elif optimal <= 255:
+                optimal = 255
+            elif optimal <= 500:
+                optimal = 500
+            elif optimal <= 1000:
+                optimal = 1000
+            else:
+                optimal = ((optimal // 500) + 1) * 500
+
+            column_types[col] = f"VARCHAR({optimal})"
+
+        default_type = "VARCHAR(255)"
+
+        if schema_name in existing_schemas:
+            existing_schemas[schema_name]["column_types"] = column_types
+            existing_schemas[schema_name]["default_type"] = default_type
+            updated += 1
+        else:
+            meta = schema_meta.get(schema_name, {})
+            new_entry = {
+                "name": schema_name,
+                "patterns": [f"{schema_name}*"],
+                "headers": meta.get("columns", []),
+                "delimiter": "|",
+                "table": meta.get("table", schema_name.lower()),
+                "column_types": column_types,
+                "default_type": default_type,
+            }
+            catalog_data["schemas"].append(new_entry)
+            updated += 1
+
+    # Rebuild schemas list preserving order
+    catalog_data["schemas"] = [
+        existing_schemas.get(s["name"], s) for s in catalog_data["schemas"]
+    ]
+
+    # Save
+    catalog_path.write_text(
+        json.dumps(catalog_data, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # Display summary
+    console.print(f"\n[bold]Profile Summary[/bold]")
+    console.print(f"  Files scanned: {len(file_list)}")
+    console.print(f"  Schemas updated: {updated}")
+    console.print(f"  Catalog: {catalog_path}")
+
+    for schema_name, col_maxes in schema_profiles.items():
+        console.print(f"\n[bold]{schema_name}[/bold] ({len(col_maxes)} columns)")
+
+        table = Table()
+        table.add_column("Column", style="cyan", max_width=35)
+        table.add_column("Max Length", justify="right")
+        table.add_column("Type", style="green")
+
+        ct = existing_schemas.get(schema_name, {}).get("column_types", {})
+        # Show top columns by size and some small ones
+        sorted_cols = sorted(col_maxes.items(), key=lambda x: -x[1])
+        for col, max_len in sorted_cols[:15]:
+            col_type = ct.get(col, f"VARCHAR({max(min_length, math.ceil(max_len * margin))})")
+            table.add_row(col, str(max_len), col_type)
+        if len(sorted_cols) > 15:
+            table.add_row(f"... and {len(sorted_cols) - 15} more", "", "")
+
+        console.print(table)
+
+
 def main():
     """Entry point."""
     cli()

@@ -100,6 +100,8 @@ class SchemaManager:
         table: str,
         columns: list[str],
         unlogged: bool = False,
+        column_types: dict[str, str] | None = None,
+        default_type: str = "TEXT",
     ) -> list[str]:
         """Ensure a table exists with the required columns.
 
@@ -110,12 +112,20 @@ class SchemaManager:
             table: Table name (will be sanitized).
             columns: Required column names.
             unlogged: Create as UNLOGGED table (faster, less durable).
+            column_types: Optional dict mapping column names to SQL types
+                (e.g. {"imsi": "VARCHAR(20)", "duration": "VARCHAR(10)"}).
+            default_type: Default SQL type for columns not in column_types.
 
         Returns:
             Full list of table columns (including metadata).
         """
         self.ensure_schema()
         table = sanitize_identifier(table)
+        if column_types is None:
+            column_types = {}
+
+        def _col_type(col: str) -> str:
+            return column_types.get(col, default_type)
 
         with self._lock:
             existing = self.get_table_columns(table)
@@ -127,7 +137,9 @@ class SchemaManager:
                     if meta not in all_columns:
                         all_columns.append(meta)
 
-                col_defs = ", ".join(f'"{col}" TEXT' for col in all_columns)
+                col_defs = ", ".join(
+                    f'"{col}" {_col_type(col)}' for col in all_columns
+                )
                 table_type = "UNLOGGED TABLE" if unlogged else "TABLE"
 
                 try:
@@ -161,7 +173,7 @@ class SchemaManager:
                             for col in missing:
                                 cur.execute(
                                     f'ALTER TABLE {self._qualified_name(table)} '
-                                    f'ADD COLUMN "{col}" TEXT'
+                                    f'ADD COLUMN "{col}" {_col_type(col)}'
                                 )
                             conn.commit()
                 except Exception as e:

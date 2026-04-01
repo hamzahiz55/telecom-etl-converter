@@ -103,10 +103,14 @@ class PostgresLoader(BaseLoader):
 
         try:
             # Ensure table exists with all columns
+            column_types = options.get("column_types", {})
+            default_type = options.get("default_type", "TEXT")
             full_columns = self._schema_manager.ensure_table(
                 table_name,
                 columns,
                 unlogged=(self._durability == "low"),
+                column_types=column_types,
+                default_type=default_type,
             )
 
             # Check for duplicate file

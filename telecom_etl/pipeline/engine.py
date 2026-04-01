@@ -129,6 +129,8 @@ class PipelineEngine:
                 filename=file_path.name,
                 flow_pattern=parse_result.schema_name or "",
                 checksum=metadata.checksum or metadata.compute_checksum(),
+                column_types=parse_result.column_types,
+                default_type=parse_result.default_type,
             )
 
             result.rows_loaded = load_result.rows_loaded
