@@ -151,6 +151,10 @@ def convert(
         settings.processing.parallel_workers = workers
 
     with PipelineEngine(settings=settings) as engine:
+        # Pre-establish DB connection to avoid cold-start latency
+        if not dry_run:
+            engine.warmup()
+
         # Process with progress bar
         with Progress(
             SpinnerColumn(),

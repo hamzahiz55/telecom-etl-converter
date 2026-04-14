@@ -72,6 +72,15 @@ class PipelineEngine:
             self._pool = get_pool(self._settings.db)
         return self._pool
 
+    def warmup(self) -> None:
+        """Pre-establish database connection to avoid cold-start latency."""
+        pool = self._get_pool()
+        try:
+            with pool.connection() as conn:
+                conn.execute("SELECT 1")
+        except Exception:
+            pass
+
     def _get_loader(self) -> PostgresLoader:
         """Get or create loader."""
         if self._loader is None:

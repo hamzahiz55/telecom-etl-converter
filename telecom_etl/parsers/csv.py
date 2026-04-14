@@ -97,6 +97,16 @@ class CSVParser(SchemaAwareParser):
         except Exception as e:
             raise ParserError(f"Failed to load schema catalog: {e}")
 
+    @staticmethod
+    def _compute_varchar_type(max_len: int) -> str:
+        """Convert a max length to an optimal VARCHAR(n) type."""
+        import math
+        optimal = max(10, math.ceil(max_len * 1.2))
+        for threshold in (10, 20, 30, 50, 100, 150, 200, 255, 500, 1000):
+            if optimal <= threshold:
+                return f"VARCHAR({threshold})"
+        return f"VARCHAR({((optimal // 500) + 1) * 500})"
+
     def _profile_column_lengths(
         self,
         file_path: Path,
@@ -109,8 +119,6 @@ class CSVParser(SchemaAwareParser):
 
         Returns a dict of column_name -> VARCHAR(n) type strings.
         """
-        import math
-
         col_maxes: dict[str, int] = {}
         try:
             with open(file_path, encoding=encoding, errors="replace") as f:
@@ -126,19 +134,32 @@ class CSVParser(SchemaAwareParser):
         except Exception:
             return {}
 
-        column_types = {}
-        for col, max_len in col_maxes.items():
-            optimal = max(10, math.ceil(max_len * 1.2))
-            # Round up to clean sizes
-            for threshold in (10, 20, 30, 50, 100, 150, 200, 255, 500, 1000):
-                if optimal <= threshold:
-                    optimal = threshold
-                    break
-            else:
-                optimal = ((optimal // 500) + 1) * 500
-            column_types[col] = f"VARCHAR({optimal})"
+        return {col: self._compute_varchar_type(mx) for col, mx in col_maxes.items()}
 
-        return column_types
+    def _profile_column_lengths_from_content(
+        self,
+        content: str,
+        headers: list[str],
+        delimiter: str,
+        skip_header: bool = True,
+    ) -> dict[str, str]:
+        """Profile column lengths from in-memory string content (no extra file read)."""
+        col_maxes: dict[str, int] = {}
+        try:
+            reader = csv.reader(io.StringIO(content), delimiter=delimiter)
+            if skip_header:
+                next(reader, None)
+            num_headers = len(headers)
+            for row in reader:
+                for i, val in enumerate(row):
+                    if i < num_headers:
+                        val_len = len(val)
+                        if val_len > col_maxes.get(headers[i], 0):
+                            col_maxes[headers[i]] = val_len
+        except Exception:
+            return {}
+
+        return {col: self._compute_varchar_type(mx) for col, mx in col_maxes.items()}
 
     def _save_schema_to_catalog(
         self,
@@ -311,10 +332,12 @@ class CSVParser(SchemaAwareParser):
                 headers = normalize_headers([c.strip() for c in first_row])
                 skip_header_row = True
 
-                # Profile column lengths from actual data
-                profiled_types = self._profile_column_lengths(
-                    file_path, headers, delimiter,
-                    encoding=stream.encoding, skip_header=True,
+                # Profile column lengths from in-memory content (single read)
+                stream.seek(0)
+                file_content = stream.read()
+                stream.seek(0)
+                profiled_types = self._profile_column_lengths_from_content(
+                    file_content, headers, delimiter, skip_header=True,
                 )
 
                 # Auto-register new schema if enabled
@@ -332,10 +355,12 @@ class CSVParser(SchemaAwareParser):
             else:
                 # Generate column names
                 headers = [f"column_{i+1}" for i in range(len(first_row))]
-                # Profile with generated column names
-                profiled_types = self._profile_column_lengths(
-                    file_path, headers, delimiter,
-                    encoding=stream.encoding, skip_header=False,
+                # Profile from in-memory content
+                stream.seek(0)
+                file_content = stream.read()
+                stream.seek(0)
+                profiled_types = self._profile_column_lengths_from_content(
+                    file_content, headers, delimiter, skip_header=False,
                 )
 
         # Derive flow and table names

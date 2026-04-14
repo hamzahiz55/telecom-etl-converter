@@ -183,47 +183,48 @@ class PostgresLoader(BaseLoader):
 
             try:
                 # Process all records in single COPY operation
-                buffer = io.StringIO()
+                # Pre-build column template: list of (is_meta, meta_val_or_col_name)
+                col_template = []
+                for col in columns:
+                    if col in meta_cols:
+                        # Pre-escaped static metadata value
+                        v = str(meta_cols[col])
+                        col_template.append((True, v))
+                    else:
+                        col_template.append((False, col))
 
+                lines = []
+                _get = dict.get
                 for record in records:
-                    # Build row with all columns - optimized
-                    row_parts = []
-                    for col in columns:
-                        if col in meta_cols:
-                            # Always use loader metadata value
-                            val = meta_cols[col]
-                        elif col in record:
-                            # Use value from parsed record
-                            val = record[col]
-                            if val is None:
-                                val = ""
-                        elif col in optional_meta_cols:
-                            # Optional metadata - empty if not in record
-                            val = ""
+                    parts = []
+                    for is_meta, key in col_template:
+                        if is_meta:
+                            parts.append(key)
                         else:
-                            val = ""
-                        # Escape for tab-delimited: replace tabs, newlines, and null bytes
-                        val_str = str(val).replace("\t", " ").replace("\n", " ").replace("\r", "").replace("\x00", "")
-                        row_parts.append(val_str)
-
-                    buffer.write("\t".join(row_parts))
-                    buffer.write("\n")
+                            val = _get(record, key)
+                            if val is None or val == "":
+                                parts.append("\\N")
+                            else:
+                                s = str(val) if not isinstance(val, str) else val
+                                if "\t" in s or "\n" in s or "\r" in s or "\x00" in s:
+                                    s = s.replace("\t", " ").replace("\n", " ").replace("\r", "").replace("\x00", "")
+                                parts.append(s)
+                    lines.append("\t".join(parts))
                     total_rows += 1
 
-                buffer.seek(0)
+                copy_bytes = ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
 
                 # Execute single COPY
                 if hasattr(cur, "copy"):
-                    # psycopg3 style - copy.write() requires bytes
                     with cur.copy(
                         f"COPY {qualified_table} ({col_list}) FROM STDIN WITH (FORMAT text)"
                     ) as copy:
-                        copy.write(buffer.getvalue().encode("utf-8"))
+                        copy.write(copy_bytes)
                 else:
-                    # psycopg2 style
+                    buf = io.BytesIO(copy_bytes)
                     cur.copy_expert(
                         f"COPY {qualified_table} ({col_list}) FROM STDIN WITH (FORMAT text)",
-                        buffer,
+                        buf,
                     )
 
                 conn.commit()
@@ -231,7 +232,7 @@ class PostgresLoader(BaseLoader):
             except Exception:
                 conn.rollback()
                 # Fallback to batched insert
-                buffer.seek(0)
+                buffer = io.StringIO(copy_data if 'copy_data' in dir() else "")
                 total_rows = self._fallback_insert_from_buffer(
                     conn, qualified_table, columns, buffer
                 )
@@ -254,7 +255,8 @@ class PostgresLoader(BaseLoader):
         rows = []
         for line in buffer:
             parts = line.rstrip("\n").split("\t")
-            rows.append(tuple(parts))
+            # Convert \N back to None for SQL NULL
+            rows.append(tuple(None if v == "\\N" else v for v in parts))
 
         if not rows:
             return 0
